@@ -15,7 +15,8 @@ import { TimelineBar } from '../../components/TimelineBar/TimelineBar';
 import { apiFetch, copyText, setStreamFavorite, FavoriteCapacityError } from '../../lib/api';
 import { formatBytes } from '../../lib/favoriteRetention';
 import { shq, pyStr } from '../../lib/exportEscaping';
-import { parseStreamsParam, buildShareLink } from '../../lib/streamsLink';
+import { parsePacketsUrl, resolveRoute, writePacketsUrl, buildShareLink, PacketsParams } from '../../lib/streamsLink';
+import { TextSearchBox } from './TextSearchBox';
 import { useStreams } from '../../lib/useStreams';
 import { usePackets } from '../../lib/usePackets';
 import { useRealtimeUpdates } from '../../lib/useRealtimeUpdates';
@@ -31,7 +32,9 @@ interface StreamRowProps {
     handleStreamClick: (_id: number) => void;
     handleFavoriteToggle: (_id: number, _fav: boolean) => void;
     addHeaderFilter: (_name: string, _value: string) => void;
+    onCopyLink: (_url: string) => void;
     tagColors: Record<string, number>;
+    flagTagNames: string[];
 }
 
 // Stream src/dst ips come CIDR-styled from the API ("10.0.0.1/32"); the
@@ -41,7 +44,7 @@ const stripCidr = (ip?: unknown): string => String(ip ?? '').replace(/\/\d+$/, '
 // index/style/ariaAttributes are injected by react-window at render time;
 // they must NOT be part of the rowProps object the library type-checks, so
 // they are declared optional here.
-function StreamRow({ index = 0, style, ariaAttributes, streams, selectedStreamIds, handleStreamClick, handleFavoriteToggle, addHeaderFilter, tagColors }: StreamRowProps & { index?: number; style?: CSSProperties; ariaAttributes?: object }) {
+function StreamRow({ index = 0, style, ariaAttributes, streams, selectedStreamIds, handleStreamClick, handleFavoriteToggle, addHeaderFilter, onCopyLink, tagColors, flagTagNames }: StreamRowProps & { index?: number; style?: CSSProperties; ariaAttributes?: object }) {
     const stream = streams[index];
     if (!stream) return null;
     return (
@@ -74,6 +77,8 @@ function StreamRow({ index = 0, style, ariaAttributes, streams, selectedStreamId
                     }
                 }}
                 tagColors={tagColors}
+                onCopyLink={onCopyLink}
+                flagTagNames={flagTagNames}
             />
         </div>
     );
@@ -82,6 +87,7 @@ function StreamRow({ index = 0, style, ariaAttributes, streams, selectedStreamId
 // Row component for virtual packet list
 interface PacketRowProps {
     packets: any[];
+    streamsArray: any[];
     isMultiSelect: boolean;
     selectedStreamL7: string | null;
     diffLeft: any | null;
@@ -89,13 +95,15 @@ interface PacketRowProps {
     onHeaderExclude: (_name: string, _value: string) => void;
     onQuickBlock: (_pattern: string) => void;
     onDiffSelect: (_p: any) => void;
+    highlightPacketId: number | null;
+    onCopyLink: (_url: string) => void;
 }
 
 // Stable per-packet row identity: heights and effects are keyed by it, not
 // by array index (see useStableRowHeight).
 const packetRowKey = (packet: any): string => `${packet._stream_id ?? packet.stream_id}:${packet.id}`;
 
-const PacketRow = ({ index = 0, style, ariaAttributes, packets, isMultiSelect, selectedStreamL7, diffLeft, addHeaderFilter, onHeaderExclude, onQuickBlock, onDiffSelect }: PacketRowProps & { index?: number; style?: CSSProperties; ariaAttributes?: object }) => {
+const PacketRow = ({ index = 0, style, ariaAttributes, packets, streamsArray, isMultiSelect, selectedStreamL7, diffLeft, addHeaderFilter, onHeaderExclude, onQuickBlock, onDiffSelect, highlightPacketId, onCopyLink }: PacketRowProps & { index?: number; style?: CSSProperties; ariaAttributes?: object }) => {
     const packet = packets[index];
     if (!packet) return null;
     const rowKey = packetRowKey(packet);
@@ -104,6 +112,7 @@ const PacketRow = ({ index = 0, style, ariaAttributes, packets, isMultiSelect, s
             <PacketCard
                 key={rowKey}
                 {...packet}
+                stream={streamsArray.find((s: any) => s.id === (packet._stream_id ?? packet.stream_id))}
                 showStreamId={isMultiSelect}
                 isHttp={selectedStreamL7 === 'http1'}
                 isGrpc={selectedStreamL7 === 'grpc'}
@@ -112,6 +121,8 @@ const PacketRow = ({ index = 0, style, ariaAttributes, packets, isMultiSelect, s
                 diffSelected={diffLeft?.id === packet.id}
                 onDiffSelect={onDiffSelect}
                 onQuickBlock={onQuickBlock}
+                highlighted={highlightPacketId != null && packet.id === highlightPacketId}
+                onCopyLink={onCopyLink}
             />
         </div>
     );
@@ -129,7 +140,14 @@ export function PacketsPage() {
     const [startTime, setStartTime] = useState<number | null>(null);
     const [endTime, setEndTime] = useState<number | null>(null);
     const timelineClearRef = useRef<(() => void) | null>(null);
-    const clearTimeSelection = () => { setStartTime(null); setEndTime(null); timelineClearRef.current?.(); };
+    // Packet anchor + resolution notice from the /packets?... link.
+    const [highlightPacketId, setHighlightPacketId] = useState<number | null>(null);
+    const [routeNotice, setRouteNotice] = useState('');
+    // Text search: the pattern restored from the URL (q) and the pattern
+    // the user last ran (kept in the URL mirror across other rewrites).
+    const [routeQuery, setRouteQuery] = useState<string | null>(null);
+    const [activeSearchQ, setActiveSearchQ] = useState<string | null>(null);
+    const [searchResetToken, setSearchResetToken] = useState(0);
     const [headerFilters, setHeaderFilters] = useState<{name: string, value: string, exclude?: boolean}[]>([]);
     // Drill-down scope from the URL (User-Agent drawer): every header
     // search runs against one service (and optionally one agent) with
@@ -211,6 +229,35 @@ export function PacketsPage() {
     // what Live toggles, so nothing auto-applies until the user hits Update.
     useRealtimeUpdates(!isRedEyeActive, onActivity, selectedStreamIds);
 
+    // The URL mirrors the page state: rebuilt from the current selections
+    // on every timeline change so reload and Share restore the same view.
+    const writeRouteUrl = (overrides?: Partial<PacketsParams>) => {
+        const serviceNames = usedServices
+            .map((id: string) => servicesArray.find((s: any) => String(s.id) === id)?.name)
+            .filter((n): n is string => !!n);
+        const service = serviceNames.length > 0 && serviceNames.every(n => n === serviceNames[0])
+            ? serviceNames[0] : undefined;
+        const tagNames = usedTags
+            .map((id: string) => tagsArray.find((t: any) => String(t.id) === id)?.name)
+            .filter((n): n is string => !!n);
+        const tag = tagNames.length > 0 && tagNames.every(n => n === tagNames[0])
+            ? tagNames[0] : undefined;
+        writePacketsUrl({
+            service,
+            tag,
+            q: activeSearchQ ?? undefined,
+            streams: selectedStreamIds.length > 0 ? selectedStreamIds : undefined,
+            from: startTime ?? undefined,
+            to: endTime ?? undefined,
+            ...overrides,
+        });
+    };
+
+    const clearTimeSelection = () => {
+        setStartTime(null); setEndTime(null); timelineClearRef.current?.();
+        writeRouteUrl({ from: undefined, to: undefined });
+    };
+
     // One-shot manual refresh: apply the pending «N новых», pull newest
     // streams + currently visible packets.
     const handleManualUpdate = useCallback(() => {
@@ -247,34 +294,13 @@ export function PacketsPage() {
         }
     };
 
-    // Initial service/tag load + handle ?stream=ID from URL
-    const pageBootRef = useRef(false);
+    // Initial service/tag load. The route application is a separate effect
+    // (below, after runHeaderSearch): resolveRoute maps service/tag names
+    // to ids through the catalogs, so it waits until both have arrived.
     useEffect(() => {
         if (isRedEyeActive) return;
         if (servicesStatus === 'idle') getServices();
         if (tagsStatus === 'idle') getTags();
-
-        if (!pageBootRef.current) {
-            pageBootRef.current = true;
-            const params = new URLSearchParams(window.location.search);
-            const ids = parseStreamsParam(params.get('streams') ?? params.get('stream'));
-            if (ids.length === 1) {
-                setTimeout(() => handleStreamClick(ids[0]), 500);
-            } else if (ids.length > 1) {
-                setTimeout(() => loadMultipleStreams(ids), 500);
-            }
-            // User-Agent drill-down from the Settings drawer: the complete
-            // filter state travels in the URL, so reload and sharing
-            // restore the scoped exact search.
-            const drilldown = parseUaDrilldown(window.location.search);
-            if (drilldown) {
-                const scope = { serviceId: drilldown.serviceId, agentId: drilldown.agentId };
-                setScopedFilter(scope);
-                const filters = [{ name: drilldown.name, value: drilldown.value }];
-                setHeaderFilters(filters);
-                runHeaderSearch(filters, scope);
-            }
-        }
     }, [isRedEyeActive, servicesStatus, tagsStatus]);
 
     // When header search is active, load matching streams individually
@@ -386,6 +412,59 @@ export function PacketsPage() {
         });
     }, [runHeaderSearch]);
 
+    // One-shot boot from the /packets?... URL: waits for the services and
+    // tags catalogs, then applies the resolved selections.
+    const pageBootRef = useRef(false);
+    useEffect(() => {
+        if (isRedEyeActive || pageBootRef.current) return;
+        if (servicesArray.length === 0 || tagsArray.length === 0) return;
+        pageBootRef.current = true;
+
+        // User-Agent drill-down from the Settings drawer: the complete
+        // filter state travels in the URL, so reload and sharing
+        // restore the scoped exact search.
+        const drilldown = parseUaDrilldown(window.location.search);
+        if (drilldown) {
+            const scope = { serviceId: drilldown.serviceId, agentId: drilldown.agentId };
+            setScopedFilter(scope);
+            const filters = [{ name: drilldown.name, value: drilldown.value }];
+            setHeaderFilters(filters);
+            runHeaderSearch(filters, scope);
+        }
+
+        const route = resolveRoute(parsePacketsUrl(window.location.search), servicesArray, tagsArray);
+        if (route.serviceIds.length > 0) setUsedServices(route.serviceIds);
+        if (route.tagIds.length > 0) setUsedTags(route.tagIds);
+        if (route.startTime != null && route.endTime != null) {
+            setStartTime(route.startTime);
+            setEndTime(route.endTime);
+        }
+        if (route.packetId != null) setHighlightPacketId(route.packetId);
+        setRouteNotice(route.notice);
+        if (route.q) setRouteQuery(route.q);
+        const ids = route.streamIds;
+        if (ids.length === 1) {
+            setTimeout(() => handleStreamClick(ids[0]), 500);
+        } else if (ids.length > 1) {
+            setTimeout(() => loadMultipleStreams(ids), 500);
+        }
+    }, [isRedEyeActive, servicesArray, tagsArray, runHeaderSearch, handleStreamClick, loadMultipleStreams]);
+
+    // Search narrows to the service filter only when one is active;
+    // usedServices holds id strings (ServiceCard emits data-service=id).
+    const searchServiceId = useMemo(() => {
+        if (usedServices.length !== 1) return null;
+        const id = Number(usedServices[0]);
+        return Number.isInteger(id) && id > 0 ? id : null;
+    }, [usedServices]);
+
+    // A run rewrites the URL (history.replace) with q so the search is
+    // shareable; clearing the results leaves the last q in place.
+    const handleSearchChange = (q: string | null) => {
+        setActiveSearchQ(q);
+        if (q !== null) writeRouteUrl({ q });
+    };
+
     const removeHeaderFilter = (index: number) => {
         const updated = headerFilters.filter((_, i) => i !== index);
         setHeaderFilters(updated);
@@ -460,14 +539,21 @@ export function PacketsPage() {
 
     // Stable rowProps so react-window rows (and the React.memo'd cards) don't
     // re-render on unrelated parent updates.
+    const copyCardLink = useCallback((url: string) => copyText(url), []);
+    const flagTagNames = useMemo(
+        () => tagsArray.filter((t: any) => t.action === 'flag').map((t: any) => String(t.name)),
+        [tagsArray]
+    );
     const streamRowProps = useMemo(() => ({
         streams: filteredStreams,
         selectedStreamIds,
         handleStreamClick,
         handleFavoriteToggle,
         addHeaderFilter,
+        onCopyLink: copyCardLink,
         tagColors,
-    }), [filteredStreams, selectedStreamIds, handleStreamClick, handleFavoriteToggle, addHeaderFilter, tagColors]);
+        flagTagNames,
+    }), [filteredStreams, selectedStreamIds, handleStreamClick, handleFavoriteToggle, addHeaderFilter, copyCardLink, tagColors, flagTagNames]);
 
     // Stabilized packet-card callbacks. Previously these were inline arrows
     // inside PacketRow — new identities every render broke memo(PacketCard),
@@ -519,6 +605,7 @@ export function PacketsPage() {
 
     const packetRowProps = useMemo(() => ({
         packets: mergedPackets,
+        streamsArray,
         isMultiSelect,
         selectedStreamL7,
         diffLeft,
@@ -526,7 +613,9 @@ export function PacketsPage() {
         onHeaderExclude,
         onQuickBlock,
         onDiffSelect,
-    }), [mergedPackets, isMultiSelect, selectedStreamL7, diffLeft, addHeaderFilter, onHeaderExclude, onQuickBlock, onDiffSelect]);
+        highlightPacketId,
+        onCopyLink: copyCardLink,
+    }), [mergedPackets, streamsArray, isMultiSelect, selectedStreamL7, diffLeft, addHeaderFilter, onHeaderExclude, onQuickBlock, onDiffSelect, highlightPacketId, copyCardLink]);
 
     // Packet cards expand on click, so their height is variable. A fixed rowHeight
     // makes an expanded card overlap the rows below it — measure each row instead.
@@ -584,12 +673,28 @@ export function PacketsPage() {
         packetsListRef.current?.scrollToRow({ index: mergedPackets.length - 1, align: 'end', behavior: 'auto' });
     }, [mergedPackets.length, liveEnabled, packetsListRef]);
 
+    // Packet anchor from a /packets?packet= link: center on the row once
+    // its batch is merged, then clear the highlight after the 3 s fade.
+    useEffect(() => {
+        if (highlightPacketId == null) return;
+        const idx = mergedPackets.findIndex((p: any) => p.id === highlightPacketId);
+        if (idx === -1) return;
+        packetsListRef.current?.scrollToRow({ index: idx, align: 'center', behavior: 'auto' });
+        const timer = setTimeout(() => setHighlightPacketId(null), 3000);
+        return () => clearTimeout(timer);
+    }, [highlightPacketId, mergedPackets, packetsListRef]);
+
     // Share: copy the MCP-canonical link (?streams=) + auto-favorite all
     // selected (server-confirmed, no optimistic stars; per-stream capacity
     // failures are reported).
     const shareStream = async () => {
         if (selectedStreamIds.length === 0) return;
-        const { url, note } = buildShareLink(window.location.origin, selectedStreamIds);
+        const { url, note } = buildShareLink(
+            window.location.origin,
+            selectedStreamIds,
+            startTime != null && endTime != null ? { from: startTime, to: endTime } : undefined,
+            activeSearchQ ?? undefined,
+        );
         copyText(url);
         setShareNote(note);
         const rejected: string[] = [];
@@ -842,6 +947,14 @@ export function PacketsPage() {
                             clearTimeSelection();
                             setHeaderFilters([]); setHeaderSearchResults(null); setHeaderExcludeIds(new Set());
                             setScopedFilter(null);
+                            setRouteNotice('');
+                            setRouteQuery(null); setActiveSearchQ(null);
+                            // The token remounts the search box: draft, results
+                            // and the armed window all go with it.
+                            setSearchResetToken(t => t + 1);
+                            // clearTimeSelection writes the URL from the pre-reset
+                            // selections, so the reset itself rewrites it clean.
+                            writePacketsUrl({});
                         }}>
                             Сброс
                         </Button>
@@ -889,6 +1002,19 @@ export function PacketsPage() {
                         </div>
                     </div>
                 </div>
+                {routeNotice && (
+                    <div className="route-notice">{routeNotice}</div>
+                )}
+                {/* Text search: armed by the button or Enter only; a run
+                    lands in the URL as q through history.replace. */}
+                <TextSearchBox
+                    key={searchResetToken}
+                    serviceId={searchServiceId}
+                    startSec={startTime}
+                    endSec={endTime}
+                    initialQuery={routeQuery ?? undefined}
+                    onSearchChange={handleSearchChange}
+                />
                 {/* Filter indicator — above scroll area */}
                 {(usedTags.length > 0 || usedServices.length > 0 || headerFilters.length > 0 || startTime != null || showFavoritesOnly) && (
                     <div className="filter-indicator">
@@ -925,9 +1051,15 @@ export function PacketsPage() {
                     </div>
                 )}
                 <TimelineBar
-                    onSelect={(start, end) => { setStartTime(Math.floor(start)); setEndTime(Math.ceil(end)); }}
+                    onSelect={(start, end) => {
+                        const s = Math.floor(start);
+                        const e = Math.ceil(end);
+                        setStartTime(s); setEndTime(e);
+                        writeRouteUrl({ from: s, to: e });
+                    }}
                     onClear={clearTimeSelection}
                     clearRef={timelineClearRef}
+                    initialRange={startTime != null && endTime != null ? { start: startTime, end: endTime } : null}
                 />
             </section>
             <section className="streams-wrapper" aria-labelledby="heading-streams">

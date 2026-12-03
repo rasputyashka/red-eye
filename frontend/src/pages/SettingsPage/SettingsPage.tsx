@@ -1454,8 +1454,7 @@ export function SettingsPage() {
                                     <Select.Option value="substr">Substring</Select.Option>
                                     <Select.Option value="bsubstr">Binary Substring (HEX)</Select.Option>
                                     <Select.Option value="ip_cidr">IP / CIDR</Select.Option>
-                                    {/* TODO: commented as unimplemented, work on this later */}
-                                    {/* <option value="expression">Expression (CEL)</option> */}
+                                    <Select.Option value="expression">Expression</Select.Option>
                                 </Select>
                                 <Select
                                     aria-label="Действие" value={filterForm.action}
@@ -1498,16 +1497,20 @@ export function SettingsPage() {
                                     </Select>
                                 </>
                             )}
-                            {/* TODO: commented as unimplemented, work on this later */}
-                            {/* {filterForm.template_type === 'expression' && (
-                                <textarea
-                                    placeholder={'CEL-выражение, напр.:\nprotocol == "TCP" && ip_in_cidr(remote_ip, "10.0.0.0/8") && payload.contains(b"flag{")'}
-                                    value={filterForm.expression_source ?? ''}
-                                    onChange={(e) => setFilterForm({ ...filterForm, expression_source: e.target.value })}
-                                    rows={3}
-                                    style={{ fontFamily: 'monospace', fontSize: '12px', width: 'calc(100% - 24px)', padding: '8px 12px', background: 'var(--re-bg-input)', border: '1px solid var(--re-border)', borderRadius: '8px', color: 'var(--re-text)', resize: 'vertical' }}
-                                />
-                            )} */}
+                            {filterForm.template_type === 'expression' && (
+                                <>
+                                    <Textarea
+                                        placeholder={'Выражение, напр.:\nregex_match(payload, "flag{[0-9a-f]+}")'}
+                                        value={filterForm.expression_source ?? ''}
+                                        onChange={(e) => setFilterForm({ ...filterForm, expression_source: e })}
+                                        rows={3}
+                                        style={{ fontFamily: 'var(--re-font-mono)', fontSize: '12px', width: 'calc(100% - 24px)', resize: 'vertical' }}
+                                    />
+                                    <div className="expression-doc">
+                                        {'Поля: payload, src_ip, dst_ip, src_port, dst_port, local_ip, remote_ip, local_port, remote_port, protocol, direction (in - к сервису, out - от сервиса), service_id, agent_id, timestamp, stream_packet_count, ttl.\nФункции: ip_in_cidr(ip, "10.0.0.0/8"), regex_match(данные, "шаблон"); шаблон до 255 символов, выражение до 4096.\nПримеры: regex_match(payload, "flag{[0-9a-f]+}") - флаг в содержимом пакета; stream_packet_count > 100 && dst_port == 8080 - поток перевалил за сто пакетов на порт 8080.'}
+                                    </div>
+                                </>
+                            )}
                             <div style={{ display: 'flex', gap: '8px' }}>
                                 <Select
                                     aria-label="Направление" value={filterForm.direction}

@@ -42,7 +42,7 @@ pub fn catalog() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "list_services",
-            description: "List monitored services (id, name, port, protocol, assignment mode). No payloads.",
+            description: "List monitored services grouped by name: name, ids (one per port row), ports, protocols. Pass an id as search_streams service_id.",
             class: ToolClass::ReadOnly,
             schema: json!({"type": "object", "properties": {}}),
         },
@@ -54,14 +54,16 @@ pub fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_streams",
-            description: "Keyset-paginated stream search with bounded service, agent, tag, favorite, IP, protocol and time filters. Returns summaries, not payloads.",
+            description: "Keyset-paginated stream search. from_secs and to_secs are RELATIVE seconds back from now (from_secs=7200 is the last two hours). For a window in the past page with cursor_time (absolute unix seconds) and cursor_id (stream id) copied from the last row of the previous page. limit is 1..100, default 20. Results carry service_name and url. Start from an event or a search hit; never page through every stream.",
             class: ToolClass::ReadOnly,
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "service_id": {"type": "integer"},
+                    "service_id": {"type": "integer", "description": "one id from list_services; a name has one id per port"},
+                    "service_name": {"type": "string", "maxLength": 255, "description": "exact service name; narrows to the streams of every port row of that name"},
                     "agent_id": {"type": "string", "maxLength": 255},
                     "tag_id": {"type": "integer"},
+                    "tag_name": {"type": "string", "maxLength": 255, "description": "exact tag name from list_tags; only streams tagged with it are returned"},
                     "favorite": {"type": "boolean"},
                     "ip": {"type": "string", "maxLength": 45, "description": "address prefix to match src or dst"},
                     "protocol": {"type": "string", "enum": ["TCP", "UDP"]},
@@ -72,6 +74,63 @@ pub fn catalog() -> Vec<ToolDef> {
                     "cursor_id": {"type": "integer"}
                 }
             }),
+        },
+        ToolDef {
+            name: "search_text",
+            description: "ASCII substring search over packet payloads, case-insensitive, 3 to 128 printable ascii characters. from_secs and to_secs are RELATIVE seconds back from now; the window is at most five minutes; limit 1..100, default 50. Every hit carries packet_id, stream_id, service_name, timestamp, a 60-character snippet and url. Start from an event or a search hit; page hits with cursor_time/cursor_id copied from the last row; never page streams.",
+            class: ToolClass::ReadOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "q": {"type": "string", "minLength": 3, "maxLength": 128, "description": "printable ascii substring; % _ and backslash are literal"},
+                    "service_id": {"type": "integer", "description": "one id from list_services"},
+                    "service_name": {"type": "string", "maxLength": 255, "description": "exact service name"},
+                    "from_secs": {"type": "integer", "description": "RELATIVE seconds back from now; the window is at most five minutes"},
+                    "to_secs": {"type": "integer", "description": "RELATIVE seconds back from now"},
+                    "limit": limit_schema(50),
+                    "cursor_time": {"type": "integer", "description": "packet timestamp (ms) of the last row of the previous page"},
+                    "cursor_id": {"type": "integer", "description": "packet id of the last row of the previous page"}
+                },
+                "required": ["q"]
+            }),
+        },
+        ToolDef {
+            name: "search_http",
+            description: "Search parsed HTTP messages by a header name (the message must carry it; ascii case-insensitive) or by a path substring, case-insensitive; exactly one of header/path is required. from_secs and to_secs are RELATIVE seconds back from now; the window is at most five minutes; limit 1..100, default 50. Items carry message_id, stream_id, packet_id, method, path, status_code and url. Start from an event or a search hit; never page streams.",
+            class: ToolClass::ReadOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "header": {"type": "string", "maxLength": 255, "description": "header name whose presence selects the message"},
+                    "path": {"type": "string", "maxLength": 2048, "description": "path substring, case-insensitive"},
+                    "service_name": {"type": "string", "maxLength": 255, "description": "exact service name"},
+                    "from_secs": {"type": "integer", "description": "RELATIVE seconds back from now; the window is at most five minutes"},
+                    "to_secs": {"type": "integer", "description": "RELATIVE seconds back from now"},
+                    "limit": limit_schema(50)
+                }
+            }),
+        },
+        ToolDef {
+            name: "search_grpc",
+            description: "Search parsed gRPC messages by a method name substring or a substring over the decoded body JSON, case-insensitive; exactly one of method/message is required. from_secs and to_secs are RELATIVE seconds back from now; the window is at most five minutes; limit 1..100, default 50. Items carry message_id, stream_id, grpc_service, method and url. Start from an event or a search hit; never page streams.",
+            class: ToolClass::ReadOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "method": {"type": "string", "maxLength": 255, "description": "method name substring, case-insensitive"},
+                    "message": {"type": "string", "maxLength": 4096, "description": "substring over the decoded body JSON"},
+                    "service_name": {"type": "string", "maxLength": 255, "description": "exact monitored service name"},
+                    "from_secs": {"type": "integer", "description": "RELATIVE seconds back from now; the window is at most five minutes"},
+                    "to_secs": {"type": "integer", "description": "RELATIVE seconds back from now"},
+                    "limit": limit_schema(50)
+                }
+            }),
+        },
+        ToolDef {
+            name: "list_tags",
+            description: "Tag definitions: id, name, template_type and action; a name goes into search_streams tag_name. Start from an event or a search; never page streams.",
+            class: ToolClass::ReadOnly,
+            schema: json!({"type": "object", "properties": {}}),
         },
         ToolDef {
             name: "get_stream_summary",
@@ -193,6 +252,34 @@ pub fn catalog() -> Vec<ToolDef> {
                 "required": ["url"]
             }),
         },
+        ToolDef {
+            name: "parse_url",
+            description: "Parse a Red Eye packets link into its parameters: service (id or name), streams (ids), tag (name or id), from and to (unix seconds) and packet id. The link must be http(s) on the configured MCP_PUBLIC_URL origin when one is configured; unknown query parameters are ignored.",
+            class: ToolClass::ReadOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "maxLength": 2048, "description": "link copied from the Red Eye UI"}
+                },
+                "required": ["url"]
+            }),
+        },
+        ToolDef {
+            name: "make_url",
+            description: "Build a Red Eye packets link in the canonical parameter order (service, streams, tag, from, to, packet; absent ones omitted). At most 25 streams; packet needs exactly one stream. Requires MCP_PUBLIC_URL.",
+            class: ToolClass::ReadOnly,
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "service": {"type": ["string", "integer"], "description": "service id or exact name"},
+                    "streams": {"type": "array", "items": {"type": "integer"}, "maxItems": 25},
+                    "tag": {"type": ["string", "integer"], "description": "tag name or id"},
+                    "from": {"type": "integer", "description": "unix seconds"},
+                    "to": {"type": "integer", "description": "unix seconds"},
+                    "packet": {"type": "integer", "description": "packet id; needs exactly one stream"}
+                }
+            }),
+        },
         // ----- Full-control mutations: listed only for full_control
         // tokens in a full_control process; the backend re-checks the
         // service credential scope independently. -----
@@ -309,10 +396,11 @@ pub fn catalog() -> Vec<ToolDef> {
                 "properties": {
                     "name": {"type": "string", "maxLength": 255},
                     "color": {"type": "integer", "minimum": 0, "maximum": 360},
-                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr"]},
-                    "template": {"type": "string", "maxLength": 255},
+                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr", "expression"]},
+                    "template": {"type": "string", "maxLength": 255, "description": "payload pattern; empty for expression"},
                     "direction": {"type": "string", "enum": ["in", "out", "both"]},
                     "special_type": {"type": "string", "enum": ["flag", "alert", "block", "block_conn", "favorite"]},
+                    "expression_source": {"type": "string", "maxLength": 4096},
                     "expected_revision": {"type": "integer"},
                     "confirm": {"type": "boolean"},
                     "reason": {"type": "string", "maxLength": 500}
@@ -330,10 +418,11 @@ pub fn catalog() -> Vec<ToolDef> {
                     "filter_id": {"type": "integer"},
                     "name": {"type": "string", "maxLength": 255},
                     "color": {"type": "integer", "minimum": 0, "maximum": 360},
-                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr"]},
-                    "template": {"type": "string", "maxLength": 255},
+                    "template_type": {"type": "string", "enum": ["regex", "substr", "bsubstr", "expression"]},
+                    "template": {"type": "string", "maxLength": 255, "description": "payload pattern; empty for expression"},
                     "direction": {"type": "string", "enum": ["in", "out", "both"]},
                     "special_type": {"type": "string", "enum": ["flag", "alert", "block", "block_conn", "favorite"]},
+                    "expression_source": {"type": "string", "maxLength": 4096},
                     "enabled": {"type": "boolean"},
                     "expected_revision": {"type": "integer"},
                     "confirm": {"type": "boolean"},
@@ -517,6 +606,22 @@ pub fn needs_dryrun(tool: &str) -> bool {
     )
 }
 
+/// Health output names the process mode so the operator reading the tool
+/// result can tell what the session allows.
+pub fn with_health_mode(mut value: Value, mode_read_only: bool) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "mode".to_string(),
+            json!(if mode_read_only {
+                "read_only"
+            } else {
+                "full_control"
+            }),
+        );
+    }
+    value
+}
+
 pub async fn stream_summary(backend: &BackendClient, stream_id: i64) -> Result<Value, String> {
     wrap(backend.stream_summary(stream_id).await)
 }
@@ -585,7 +690,20 @@ pub async fn dispatch_read(
     match tool {
         "list_services" => wrap(backend.list_services().await),
         "list_agents" => wrap(backend.list_agents().await),
+        "list_tags" => wrap(backend.list_tags().await),
         "search_streams" => wrap(backend.search_streams(args).await),
+        "search_text" => {
+            let query = crate::backend::text_search_query(args)?;
+            wrap(backend.search_text(&query).await)
+        }
+        "search_http" => {
+            let query = crate::backend::http_search_query(args)?;
+            wrap(backend.http_search(&query).await)
+        }
+        "search_grpc" => {
+            let query = crate::backend::grpc_search_query(args)?;
+            wrap(backend.grpc_search(&query).await)
+        }
         "get_stream_summary" => stream_summary(backend, int_arg("stream_id")?).await,
         "get_stream_messages" => {
             stream_messages(
@@ -782,6 +900,7 @@ pub async fn dispatch_mutation(
                 "template",
                 "direction",
                 "special_type",
+                "expression_source",
             ] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     body[k] = v.clone();
@@ -798,6 +917,7 @@ pub async fn dispatch_mutation(
                 "template",
                 "direction",
                 "special_type",
+                "expression_source",
                 "enabled",
             ] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
@@ -840,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_contains_the_exact_read_only_thirteen() {
+    fn catalog_contains_the_exact_read_only_nineteen() {
         let read: Vec<&str> = catalog()
             .iter()
             .filter(|t| t.class == ToolClass::ReadOnly)
@@ -850,6 +970,10 @@ mod tests {
             "list_services",
             "list_agents",
             "search_streams",
+            "search_text",
+            "search_http",
+            "search_grpc",
+            "list_tags",
             "get_stream_summary",
             "get_stream_messages",
             "get_packet",
@@ -860,6 +984,8 @@ mod tests {
             "get_soc_result",
             "get_component_health",
             "get_selected_streams",
+            "parse_url",
+            "make_url",
         ];
         assert_eq!(read, expected);
         let def = catalog()
@@ -869,6 +995,98 @@ mod tests {
         assert_eq!(def.class, ToolClass::ReadOnly);
         assert!(def.description.contains("MCP_PUBLIC_URL"));
         assert!(def.description.contains("25"));
+    }
+
+    #[test]
+    fn search_text_rejects_short_and_wide() {
+        let short = json!({"q": "ab"});
+        assert_eq!(
+            crate::backend::text_search_query(&short).unwrap_err(),
+            "pattern must be 3 to 128 ascii characters"
+        );
+        let cyrillic = json!({"q": "\u{444}\u{43B}\u{430}\u{433}"});
+        assert!(crate::backend::text_search_query(&cyrillic).is_err());
+
+        let wide = json!({"q": "needle", "from_secs": 361, "to_secs": 0});
+        assert_eq!(
+            crate::backend::text_search_query(&wide).unwrap_err(),
+            "window wider than five minutes"
+        );
+
+        let ok = json!({"q": "flag", "from_secs": 300, "to_secs": 0});
+        let query = crate::backend::text_search_query(&ok).unwrap();
+        assert!(query.starts_with("q=flag&"));
+        assert!(query.contains("start_time="));
+        assert!(query.contains("end_time="));
+        assert!(query.contains("limit=50"));
+
+        let no_window = json!({"q": "flag"});
+        assert!(
+            !crate::backend::text_search_query(&no_window)
+                .unwrap()
+                .contains("start_time"),
+            "no window given, none is sent"
+        );
+    }
+
+    #[test]
+    fn search_http_requires_header_or_path() {
+        let err = crate::backend::http_search_query(&json!({"limit": 5})).unwrap_err();
+        assert_eq!(err, "one of 'header' or 'path' is required");
+        let err = crate::backend::http_search_query(&json!({"header": " "})).unwrap_err();
+        assert_eq!(err, "one of 'header' or 'path' is required");
+
+        let by_header =
+            crate::backend::http_search_query(&json!({"header": "User-Agent"})).unwrap();
+        assert_eq!(by_header, "header=User-Agent&limit=50");
+        let by_path = crate::backend::http_search_query(&json!({"path": "/api/v1"})).unwrap();
+        assert!(by_path.starts_with("path=%2Fapi%2Fv1&"));
+
+        let grpc_err = crate::backend::grpc_search_query(&json!({})).unwrap_err();
+        assert_eq!(grpc_err, "one of 'method' or 'message' is required");
+        let by_method =
+            crate::backend::grpc_search_query(&json!({"method": "/pkg.Svc/Get"})).unwrap();
+        assert!(by_method.contains("method=%2Fpkg.Svc%2FGet"));
+    }
+
+    #[test]
+    fn search_descriptions_carry_the_postmortem_rules() {
+        for name in ["search_text", "search_http", "search_grpc"] {
+            let def = catalog().into_iter().find(|t| t.name == name).unwrap();
+            assert!(
+                def.description.contains("RELATIVE"),
+                "{}: relative seconds not described",
+                name
+            );
+            assert!(
+                def.description.contains("five minutes"),
+                "{}: window bound not described",
+                name
+            );
+            assert!(
+                def.description.contains("never page streams"),
+                "{}: paging rule not described",
+                name
+            );
+        }
+        let text = catalog()
+            .into_iter()
+            .find(|t| t.name == "search_text")
+            .unwrap();
+        assert!(
+            text.description
+                .contains("case-insensitive, 3 to 128 printable ascii"),
+            "search_text: ascii substring contract not described"
+        );
+        let streams = catalog()
+            .into_iter()
+            .find(|t| t.name == "search_streams")
+            .unwrap();
+        assert!(
+            streams.description.contains("never page"),
+            "search_streams: paging rule not described"
+        );
+        assert!(streams.schema["properties"]["tag_name"].is_object());
     }
 
     #[test]
@@ -936,5 +1154,60 @@ mod tests {
         assert!(validate_args(Some(&deep_map)).is_err());
         let ok = json!({"stream_id": 1}).as_object().unwrap().clone();
         assert!(validate_args(Some(&ok)).is_ok());
+    }
+
+    #[test]
+    fn catalog_describes_relative_time_and_limits() {
+        let search = catalog()
+            .into_iter()
+            .find(|t| t.name == "search_streams")
+            .unwrap();
+        assert!(
+            search.description.contains("RELATIVE"),
+            "search_streams: {}",
+            search.description
+        );
+        assert!(search.description.contains("cursor_time"));
+        assert!(search.description.contains("1..100"));
+        assert!(search.schema["properties"]["service_name"].is_object());
+        let services = catalog()
+            .into_iter()
+            .find(|t| t.name == "list_services")
+            .unwrap();
+        assert!(
+            services.description.contains("one per port"),
+            "list_services: {}",
+            services.description
+        );
+    }
+
+    #[test]
+    fn health_result_names_the_mode() {
+        let base = json!({"db": true});
+        assert_eq!(with_health_mode(base.clone(), true)["mode"], "read_only");
+        assert_eq!(with_health_mode(base, false)["mode"], "full_control");
+    }
+
+    #[test]
+    fn create_filter_schema_accepts_expressions() {
+        let def = catalog()
+            .into_iter()
+            .find(|t| t.name == "create_filter")
+            .unwrap();
+        assert_eq!(
+            def.schema["properties"]["template_type"]["enum"],
+            json!(["regex", "substr", "bsubstr", "expression"])
+        );
+        assert_eq!(
+            def.schema["properties"]["expression_source"]["maxLength"],
+            json!(4096)
+        );
+        assert!(
+            def.schema["properties"]["template"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("expression"),
+            "template description must mention expression"
+        );
     }
 }

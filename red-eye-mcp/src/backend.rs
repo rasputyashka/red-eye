@@ -150,28 +150,24 @@ impl BackendClient {
     }
 
     pub async fn search_streams(&self, args: &Value) -> Result<Value, BackendError> {
-        let mut q = Vec::new();
-        for (arg, key) in [
-            ("service_id", "service_id"),
-            ("agent_id", "agent_id"),
-            ("tag_id", "tag_id"),
-            ("ip", "ip"),
-            ("protocol", "protocol"),
-            ("from_secs", "from_secs"),
-            ("to_secs", "to_secs"),
-            ("cursor_time", "cursor_time"),
-            ("cursor_id", "cursor_id"),
-        ] {
-            if let Some(v) = args.get(arg).filter(|v| !v.is_null()) {
-                q.push(format!("{}={}", key, urlencode(&v.to_string())));
-            }
-        }
-        if args.get("favorite").and_then(|v| v.as_bool()) == Some(true) {
-            q.push("favorite=true".to_string());
-        }
-        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
-        q.push(format!("limit={}", limit.clamp(1, 100)));
-        self.get(&format!("/api/mcp/streams?{}", q.join("&"))).await
+        self.get(&format!("/api/mcp/streams?{}", streams_query(args)))
+            .await
+    }
+
+    pub async fn search_text(&self, query: &str) -> Result<Value, BackendError> {
+        self.get(&format!("/api/mcp/search?{}", query)).await
+    }
+
+    pub async fn http_search(&self, query: &str) -> Result<Value, BackendError> {
+        self.get(&format!("/api/mcp/http-search?{}", query)).await
+    }
+
+    pub async fn grpc_search(&self, query: &str) -> Result<Value, BackendError> {
+        self.get(&format!("/api/mcp/grpc-search?{}", query)).await
+    }
+
+    pub async fn list_tags(&self) -> Result<Value, BackendError> {
+        self.get("/api/mcp/tags").await
     }
 
     pub async fn stream_summary(&self, stream_id: i64) -> Result<Value, BackendError> {
@@ -330,6 +326,160 @@ impl BackendClient {
     }
 }
 
+/// Query string for /api/mcp/streams: strings urlencode the raw value,
+/// numbers and booleans go through to_string (JSON quoting matches nothing).
+pub fn streams_query(args: &Value) -> String {
+    let mut q = Vec::new();
+    for (arg, key) in [
+        ("service_id", "service_id"),
+        ("service_name", "service_name"),
+        ("agent_id", "agent_id"),
+        ("tag_id", "tag_id"),
+        ("tag_name", "tag_name"),
+        ("ip", "ip"),
+        ("protocol", "protocol"),
+        ("favorite", "favorite"),
+        ("from_secs", "from_secs"),
+        ("to_secs", "to_secs"),
+        ("cursor_time", "cursor_time"),
+        ("cursor_id", "cursor_id"),
+    ] {
+        if let Some(v) = args.get(arg).filter(|v| !v.is_null()) {
+            let rendered = match v.as_str() {
+                Some(s) => urlencode(s),
+                None => v.to_string(),
+            };
+            q.push(format!("{}={}", key, rendered));
+        }
+    }
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
+    q.push(format!("limit={}", limit.clamp(1, 100)));
+    q.join("&")
+}
+
+// The bounded search contract shared by the search tools: the window is
+// five minutes and the pattern is 3..128 printable ascii. The tool
+// validates both before the call so the caller sees the backend's own
+// error text instead of a transport round trip.
+pub const SEARCH_WINDOW_MS: i64 = 5 * 60 * 1000;
+pub const PATTERN_MIN: usize = 3;
+pub const PATTERN_MAX: usize = 128;
+
+pub fn pattern_is_valid(q: &str) -> bool {
+    (PATTERN_MIN..=PATTERN_MAX).contains(&q.len()) && q.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Relative from_secs/to_secs -> absolute start_time/end_time in
+/// milliseconds. A missing side is derived so only an explicitly wide
+/// window is rejected.
+pub fn window_bounds_ms(args: &Value) -> Result<Option<(i64, i64)>, String> {
+    let from = args.get("from_secs").and_then(|v| v.as_i64());
+    let to = args.get("to_secs").and_then(|v| v.as_i64());
+    let (Some(from), Some(to)) = (from, to) else {
+        if from.is_none() && to.is_none() {
+            return Ok(None);
+        }
+        let now = now_ms();
+        let end = to.map(|t| now - t * 1000).unwrap_or(now);
+        let start = from
+            .map(|f| now - f * 1000)
+            .unwrap_or(end - SEARCH_WINDOW_MS);
+        return finish_window(start, end);
+    };
+    let now = now_ms();
+    finish_window(now - from * 1000, now - to * 1000)
+}
+
+fn finish_window(start: i64, end: i64) -> Result<Option<(i64, i64)>, String> {
+    if end - start > SEARCH_WINDOW_MS {
+        return Err("window wider than five minutes".to_string());
+    }
+    Ok(Some((start, end)))
+}
+
+fn push_window(q: &mut Vec<String>, bounds: Option<(i64, i64)>) {
+    if let Some((start, end)) = bounds {
+        q.push(format!("start_time={}", start));
+        q.push(format!("end_time={}", end));
+    }
+}
+
+fn push_optional(q: &mut Vec<String>, args: &Value, key: &str) {
+    if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
+        let rendered = match v.as_str() {
+            Some(s) => urlencode(s),
+            None => v.to_string(),
+        };
+        q.push(format!("{}={}", key, rendered));
+    }
+}
+
+/// GET /api/mcp/search query from tool arguments.
+pub fn text_search_query(args: &Value) -> Result<String, String> {
+    let raw = args
+        .get("q")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !pattern_is_valid(raw) {
+        return Err("pattern must be 3 to 128 ascii characters".to_string());
+    }
+    let mut q = vec![format!("q={}", urlencode(raw))];
+    push_optional(&mut q, args, "service_id");
+    push_optional(&mut q, args, "service_name");
+    push_window(&mut q, window_bounds_ms(args)?);
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50);
+    q.push(format!("limit={}", limit.clamp(1, 100)));
+    if let Some(v) = args.get("cursor_time").and_then(|v| v.as_i64()) {
+        q.push(format!("cursor_time={}", v));
+    }
+    if let Some(v) = args.get("cursor_id").and_then(|v| v.as_i64()) {
+        q.push(format!("cursor_id={}", v));
+    }
+    Ok(q.join("&"))
+}
+
+/// GET /api/mcp/http-search query: exactly one of header/path is needed.
+pub fn http_search_query(args: &Value) -> Result<String, String> {
+    let header = args.get("header").and_then(|v| v.as_str()).map(str::trim);
+    let path = args.get("path").and_then(|v| v.as_str()).map(str::trim);
+    if header.map(str::is_empty).unwrap_or(true) && path.map(str::is_empty).unwrap_or(true) {
+        return Err("one of 'header' or 'path' is required".to_string());
+    }
+    let mut q = Vec::new();
+    push_optional(&mut q, args, "header");
+    push_optional(&mut q, args, "path");
+    push_optional(&mut q, args, "service_name");
+    push_window(&mut q, window_bounds_ms(args)?);
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50);
+    q.push(format!("limit={}", limit.clamp(1, 100)));
+    Ok(q.join("&"))
+}
+
+/// GET /api/mcp/grpc-search query: exactly one of method/message is needed.
+pub fn grpc_search_query(args: &Value) -> Result<String, String> {
+    let method = args.get("method").and_then(|v| v.as_str()).map(str::trim);
+    let message = args.get("message").and_then(|v| v.as_str()).map(str::trim);
+    if method.map(str::is_empty).unwrap_or(true) && message.map(str::is_empty).unwrap_or(true) {
+        return Err("one of 'method' or 'message' is required".to_string());
+    }
+    let mut q = Vec::new();
+    push_optional(&mut q, args, "method");
+    push_optional(&mut q, args, "message");
+    push_optional(&mut q, args, "service_name");
+    push_window(&mut q, window_bounds_ms(args)?);
+    let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50);
+    q.push(format!("limit={}", limit.clamp(1, 100)));
+    Ok(q.join("&"))
+}
+
 async fn handle_status(resp: reqwest::Response) -> Result<reqwest::Response, BackendError> {
     let status = resp.status().as_u16();
     match status {
@@ -378,5 +528,21 @@ mod tests {
         assert_eq!(urlencode("10.0.0.1"), "10.0.0.1");
         assert_eq!(urlencode("a b/c"), "a%20b%2Fc");
         assert_eq!(urlencode("x&y=z"), "x%26y%3Dz");
+    }
+
+    #[test]
+    fn streams_query_serializes_strings_unquoted() {
+        let args =
+            json!({"agent_id": "vulnbox1", "protocol": "TCP", "favorite": true, "limit": 500});
+        assert_eq!(
+            streams_query(&args),
+            "agent_id=vulnbox1&protocol=TCP&favorite=true&limit=100"
+        );
+    }
+
+    #[test]
+    fn streams_query_passes_service_name() {
+        let args = json!({"service_name": "web app", "limit": 500});
+        assert_eq!(streams_query(&args), "service_name=web%20app&limit=100");
     }
 }
