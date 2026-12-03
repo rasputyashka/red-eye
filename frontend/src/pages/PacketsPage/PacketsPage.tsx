@@ -418,7 +418,7 @@ export function PacketsPage() {
     const pageBootRef = useRef(false);
     useEffect(() => {
         if (isRedEyeActive || pageBootRef.current) return;
-        if (servicesArray.length === 0 || tagsArray.length === 0) return;
+        if (servicesStatus !== 'success' || tagsStatus !== 'success') return;
         pageBootRef.current = true;
 
         // User-Agent drill-down from the Settings drawer: the complete
@@ -442,14 +442,14 @@ export function PacketsPage() {
         }
         if (route.packetId != null) setHighlightPacketId(route.packetId);
         setRouteNotice(route.notice);
-        if (route.q) setRouteQuery(route.q);
+        if (route.q) { setRouteQuery(route.q); setActiveSearchQ(route.q); }
         const ids = route.streamIds;
         if (ids.length === 1) {
             setTimeout(() => handleStreamClick(ids[0]), 500);
         } else if (ids.length > 1) {
             setTimeout(() => loadMultipleStreams(ids), 500);
         }
-    }, [isRedEyeActive, servicesArray, tagsArray, runHeaderSearch, handleStreamClick, loadMultipleStreams]);
+    }, [isRedEyeActive, servicesStatus, tagsStatus, servicesArray, tagsArray, runHeaderSearch, handleStreamClick, loadMultipleStreams]);
 
     // Search narrows to the service filter only when one is active;
     // usedServices holds id strings (ServiceCard emits data-service=id).
