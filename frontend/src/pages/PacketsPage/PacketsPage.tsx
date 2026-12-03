@@ -221,6 +221,7 @@ export function PacketsPage() {
         setMergeOverride,
         handleStreamClick,
         loadMultipleStreams,
+        refreshPackets,
     } = usePackets(streamsArray, servicesArray);
 
     // Live OFF keeps the WS subscription alive: it only feeds the freeze
@@ -264,8 +265,8 @@ export function PacketsPage() {
         acceptNew();
         queryClient.invalidateQueries({ queryKey: ['streams'] });
         selectedStreamIds.forEach(id => queryClient.invalidateQueries({ queryKey: ['packets', id] }));
-        if (selectedStreamIds.length > 0) loadMultipleStreams(selectedStreamIds);
-    }, [queryClient, acceptNew, selectedStreamIds, loadMultipleStreams]);
+        void refreshPackets(selectedStreamIds);
+    }, [queryClient, acceptNew, selectedStreamIds, refreshPackets]);
 
     const getServices = async () => {
         if (servicesStatus !== 'idle') return;
@@ -332,8 +333,8 @@ export function PacketsPage() {
     // base list INSTEAD of the server-filtered one, so the tag/service
     // selection must be re-applied client-side on top of it — otherwise
     // toggling a tag while a header search is open silently does nothing
-    // (the "reset doesn't reset" bug). In 'and' mode every selected tag
-    // name AND service must match; in 'or' mode any of them. Favorites
+    // (the "reset doesn't reset" bug). In 'and' mode any selected tag
+    // AND any selected service must match; in 'or' mode either group. Favorites
     // filtering is server-side (favoritesOnly above), never client-side.
     const filteredStreams = useMemo(() => {
         let streams = headerSearchResults ? headerFilteredStreams : streamsArray;
@@ -649,16 +650,18 @@ export function PacketsPage() {
     // instead of reacting to every WS activity flush.
     const packetsListRef = useListRef();
     useEffect(() => {
-        if (!liveEnabled || selectedStreamIds.length === 0) return;
+        if (!live) return;
         const timer = setInterval(() => {
-            loadMultipleStreams(selectedStreamIds);
+            void refreshPackets(selectedStreamIds);
             const streamsEl = streamsListRef.current?.element;
-            if (streamsEl && streamsEl.scrollTop < 40) {
+            if (!streamsEl || streamsEl.scrollTop < 40) {
                 acceptNew(false);
+            } else {
+                void queryClient.invalidateQueries({ queryKey: ['streams'] });
             }
         }, 5000);
         return () => clearInterval(timer);
-    }, [liveEnabled, selectedStreamIds, loadMultipleStreams, acceptNew, streamsListRef]);
+    }, [live, selectedStreamIds, refreshPackets, acceptNew, streamsListRef, queryClient]);
 
     const lastPacketCountRef = useRef(0);
     useEffect(() => {
@@ -886,35 +889,15 @@ export function PacketsPage() {
     };
 
     const handleTagClick = (e) => {
-        const tagName = e.currentTarget.dataset.service;
-        const isAlt = e.altKey;
-        setUsedTags(prev => {
-            if (prev.includes(tagName)) {
-                const next = prev.filter(t => t !== tagName);
-                if (next.length === 0) setFilterMode('and');
-                return next;
-            }
-            if (prev.length === 0 && usedServices.length === 0) {
-                setFilterMode(isAlt ? 'or' : 'and');
-            }
-            return [...prev, tagName];
-        });
+        const id = e.currentTarget.dataset.service;
+        setUsedTags(prev => prev.includes(id) ? prev.filter(value => value !== id) : [...prev, id]);
     };
     const handleServiceClick = (e) => {
-        const serviceName = e.currentTarget.dataset.service;
-        const isAlt = e.altKey;
-        setUsedServices(prev => {
-            if (prev.includes(serviceName)) {
-                const next = prev.filter(s => s !== serviceName);
-                if (next.length === 0 && usedTags.length === 0) setFilterMode('and');
-                return next;
-            }
-            if (prev.length === 0 && usedTags.length === 0) {
-                setFilterMode(isAlt ? 'or' : 'and');
-            }
-            return [...prev, serviceName];
-        });
+        const id = e.currentTarget.dataset.service;
+        setUsedServices(prev => prev.includes(id) ? prev.filter(value => value !== id) : [...prev, id]);
     };
+    const activeFilterCount = usedTags.length + usedServices.length + headerFilters.length
+        + Number(startTime != null) + Number(showFavoritesOnly);
 
     return (
         <div className="packetsPage">
@@ -959,33 +942,43 @@ export function PacketsPage() {
                             Сброс
                         </Button>
                     </div>
-                    {(usedTags.length > 0 || usedServices.length > 0) && (
-                        <div className={`filter-mode-badge ${filterMode === 'or' ? 'filter-mode-or' : 'filter-mode-and'}`}>
-                            {filterMode === 'or' ? 'OR' : 'AND'}
-                        </div>
-                    )}
                     <div className="packets-live-strip">
-                        <Button mode="tertiary"
-                            aria-pressed={liveEnabled} className={`merge-toggle-btn ${liveEnabled ? 'active' : ''}`}
+                        <Button mode="secondary"
+                            isPressed={liveEnabled} aria-pressed={liveEnabled} className="live-toggle"
+                            iconBefore={<span className="live-status-dot" aria-hidden="true" />}
                             onClick={() => setLiveEnabled(prev => !prev)}
-                            title={liveEnabled ? 'Автообновление включено: стримы и пакеты обновляются пачками' : 'Автообновление выключено — нажмите Update, чтобы применить накопленное'}
+                            title={liveEnabled ? 'Выключить автообновление потоков и пакетов' : 'Включить автообновление потоков и пакетов'}
                         >
-                            Live
+                            Live: {liveEnabled ? 'включён' : 'выключен'}
                         </Button>
                         <Button mode="secondary" iconBefore={<Reload />} className="toolbar-btn" onClick={handleManualUpdate} title="Обновить вручную (применить накопленное)">
                             Обновить
-                            {!liveEnabled && newStreamsCount > 0 && (
+                            {newStreamsCount > 0 && (
                                 <span className="live-strip-badge">{newStreamsCount}</span>
                             )}
                         </Button>
                     </div>
+                </div>
+                <div className="filter-matching">
+                    <div className="filter-buttons-row" role="group" aria-label="Связь тегов и сервисов" aria-describedby="filter-matching-hint">
+                        <span>Показывать:</span>
+                        <Button mode="secondary" size="small" className="filter-match-option" isPressed={filterMode === 'and'}
+                            onClick={() => setFilterMode('and')}>Теги и сервисы</Button>
+                        <Button mode="secondary" size="small" className="filter-match-option" isPressed={filterMode === 'or'}
+                            onClick={() => setFilterMode('or')}>Теги или сервисы</Button>
+                    </div>
+                    <p id="filter-matching-hint" className="filter-hint">
+                        {filterMode === 'and'
+                            ? 'Любой выбранный тег и любой выбранный сервис. Пустая группа не ограничивает выборку.'
+                            : 'Любой выбранный тег или любой выбранный сервис.'}
+                    </p>
                 </div>
                 <div className="traffic-filter-groups">
                     <div className="traffic-filter-group">
                         <h3 className="filter-section-heading">Теги</h3>
                         <LoadNotice status={tagsStatus === 'idle' ? 'pending' : tagsStatus}>{tagsStatus === 'error' ? 'Не удалось загрузить теги.' : 'Загрузка тегов…'}</LoadNotice>
                         {tagsStatus === 'success' && tagsArray.length === 0 && <p className="filter-hint">Теги появятся при срабатывании правил.</p>}
-                        <div className={`tag-filter d-inline-block${filterMode === 'or' ? ' filter-or-mode' : ''}`}>
+                        <div className="tag-filter">
                             {tagsArray.map((service) => {
                                 return <ServiceCard key={service.id} service={service} selected={usedTags.includes(String(service.id))} onTagClick={handleTagClick} />;
                             })}
@@ -995,7 +988,7 @@ export function PacketsPage() {
                         <h3 className="filter-section-heading">Сервисы</h3>
                         <LoadNotice status={servicesStatus === 'idle' ? 'pending' : servicesStatus}>{servicesStatus === 'error' ? 'Не удалось загрузить сервисы.' : 'Загрузка сервисов…'}</LoadNotice>
                         {servicesStatus === 'success' && servicesArray.length === 0 && <p className="filter-hint">Нет доступных сервисов. <Transit to="/settings">Настроить сервисы</Transit></p>}
-                        <div className={`service-filter d-inline-block${filterMode === 'or' ? ' filter-or-mode' : ''}`}>
+                        <div className="service-filter">
                             {servicesArray.map((service) => {
                                 return <ServiceCard key={service.id} service={service} selected={usedServices.includes(String(service.id))} onTagClick={handleServiceClick} />;
                             })}
@@ -1015,10 +1008,23 @@ export function PacketsPage() {
                     initialQuery={routeQuery ?? undefined}
                     onSearchChange={handleSearchChange}
                 />
+                {activeFilterCount === 0 && <p className="filter-empty-summary">Фильтры не выбраны — показаны все потоки.</p>}
                 {/* Filter indicator — above scroll area */}
                 {(usedTags.length > 0 || usedServices.length > 0 || headerFilters.length > 0 || startTime != null || showFavoritesOnly) && (
                     <div className="filter-indicator">
-                        <span>Фильтр активен</span>
+                        <strong className="filter-summary">Активные фильтры: {activeFilterCount}</strong>
+                        <div className="filter-indicator-chips">
+                            {[
+                                ...usedTags.map(id => ({ key: `tag-${id}`, label: `Тег: ${tagsArray.find(tag => String(tag.id) === id)?.name ?? id}`, remove: () => setUsedTags(prev => prev.filter(value => value !== id)) })),
+                                ...usedServices.map(id => ({ key: `service-${id}`, label: `Сервис: ${servicesArray.find(service => String(service.id) === id)?.name ?? id}`, remove: () => setUsedServices(prev => prev.filter(value => value !== id)) })),
+                                ...(showFavoritesOnly ? [{ key: 'favorites', label: 'Только избранные', remove: () => setShowFavoritesOnly(false) }] : []),
+                            ].map(filter => (
+                                <span key={filter.key} className="filter-indicator-chip">
+                                    {filter.label}
+                                    <Button mode="tertiary" size="small" aria-label={`Снять фильтр «${filter.label}»`} iconBefore={<Cross />} onClick={filter.remove} />
+                                </span>
+                            ))}
+                        </div>
                         {startTime != null && (
                             <div style={{ color: 'var(--re-text-secondary)', fontSize: '11px', marginTop: '4px' }}>
                                 {new Date(startTime * 1000).toLocaleTimeString()} — {new Date(endTime! * 1000).toLocaleTimeString()}
