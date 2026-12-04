@@ -226,6 +226,7 @@ main.content { min-width: 0; min-height: 0; overflow: hidden; }
 .stat-total { color: var(--re-text-muted); font-size: 18px; }
 .stat-label, .port-info, .agent-count { color: var(--re-text-secondary); font-size: 13px; }
 .stat-label { margin-top: 6px; }
+.stat-sub { margin-top: 2px; color: var(--re-text-muted); font-size: 12px; }
 .stat-active, .fb-ok, .status-text.online { color: var(--re-success); }
 .fb-leak { color: var(--re-error); }
 .setup-guide { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 12px; padding: 16px 20px; border-left: 3px solid var(--re-accent); background: var(--re-bg-card); }
