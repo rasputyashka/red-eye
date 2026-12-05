@@ -10,6 +10,7 @@ interface ServiceCardProps {
 export function ServiceCard({ service, selected, onTagClick }: ServiceCardProps) {
     return (
         <Button mode="secondary" size="small" className="service-card" data-service={service.id}
+            iconBefore={<span className="filter-selection-mark" aria-hidden="true">{selected ? '✓' : ''}</span>}
             isPressed={selected} aria-pressed={selected} title={service.name} onClick={onTagClick}>
             {service.name}
         </Button>

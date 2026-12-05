@@ -26,12 +26,12 @@ export function usePackets(streamsArray: any[], servicesArray: any[]) {
         return unique.length === 1 ? unique[0] : 'unknown';
     }, [selectedStreamIds, streamsArray]);
 
-    const loadPacketsForStream = useCallback(async (streamId: number): Promise<any[]> => {
+    const loadPacketsForStream = useCallback(async (streamId: number, force = false): Promise<any[]> => {
         try {
             const data = await queryClient.fetchQuery({
                 queryKey: ['packets', streamId],
                 queryFn: () => apiFetch<any>(`/api/packet/stream_id/${streamId}`),
-                staleTime: 3_000,
+                staleTime: force ? 0 : 3_000,
             });
             if (data) {
                 const packets = Object.values(data) as any[];
@@ -98,6 +98,15 @@ export function usePackets(streamsArray: any[], servicesArray: any[]) {
         setPacketsByStream(results);
     }, [loadPacketsForStream]);
 
+    // Refresh data without reselecting streams: a polling tick must not reset
+    // the Live timer or restore a selection changed while the request ran.
+    const refreshPackets = useCallback(async (ids: number[]) => {
+        if (ids.length === 0) return;
+        const entries = await Promise.all(ids.slice(0, MAX_SELECTED_STREAMS).map(async id =>
+            [id, await loadPacketsForStream(id, true)] as const));
+        setPacketsByStream(prev => ({ ...prev, ...Object.fromEntries(entries) }));
+    }, [loadPacketsForStream]);
+
     // Combine packets — single stream keeps server order, multi-select sorts by time+id
     const packetData = useMemo(() => {
         if (selectedStreamIds.length === 1) {
@@ -154,5 +163,6 @@ export function usePackets(streamsArray: any[], servicesArray: any[]) {
         setMergeOverride,
         handleStreamClick,
         loadMultipleStreams,
+        refreshPackets,
     };
 }

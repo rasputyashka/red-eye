@@ -10,9 +10,9 @@
   --re-panel-radius: 8px;
   --re-font-mono: 'JetBrains Mono', monospace;
   --re-gutter: 8px;
-  --re-accent: var(--color--marina_400);
-  --re-accent-hover: var(--color--marina_300);
-  --re-accent-soft: var(--color--marina_900);
+  --re-accent: var(--color--kaspersky_green_300);
+  --re-accent-hover: var(--color--kaspersky_green_200);
+  --re-accent-soft: var(--color--kaspersky_green_800);
   --re-danger: var(--color--red_400);
   --re-danger-hover: var(--color--red_300);
   --re-danger-soft: var(--color--red_900);
@@ -140,6 +140,11 @@ h3 { font-size: 16px; font-weight: 500; }
 .workspace-navigation .ant-layout-sider-children { display: flex; flex-direction: column; min-height: 100%; }
 .workspace-navigation .menu-size-control { order: 2; align-self: flex-start; flex-shrink: 0; margin: 8px; }
 .workspace-navigation a.uif-nav-item-entry { align-items: center; }
+.workspace-navigation a.uif-nav-item-entry.active,
+.workspace-navigation a.uif-nav-item-entry.active:hover {
+  background: var(--re-accent-soft);
+  color: var(--re-accent-hover);
+}
 .workspace-navigation .uif-nav-item-entry-icon { display: grid; place-items: center; align-self: center; }
 .workspace-navigation .nav-scrollable { flex: 1; min-height: 0; }
 /* Keep the existing link names accessible in UIF's icon-only menu. */
@@ -221,6 +226,7 @@ main.content { min-width: 0; min-height: 0; overflow: hidden; }
 .stat-total { color: var(--re-text-muted); font-size: 18px; }
 .stat-label, .port-info, .agent-count { color: var(--re-text-secondary); font-size: 13px; }
 .stat-label { margin-top: 6px; }
+.stat-sub { margin-top: 2px; color: var(--re-text-muted); font-size: 12px; }
 .stat-active, .fb-ok, .status-text.online { color: var(--re-success); }
 .fb-leak { color: var(--re-error); }
 .setup-guide { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 12px; padding: 16px 20px; border-left: 3px solid var(--re-accent); background: var(--re-bg-card); }
@@ -384,7 +390,20 @@ main.content { min-width: 0; min-height: 0; overflow: hidden; }
 .filter-hint { margin: 0; }
 .service-card.hexa-ui-button { min-width: 0; max-width: min(100%, 22ch); min-height: 28px; }
 .service-card.hexa-ui-button > span { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.filter-or-mode .service-card[aria-pressed="true"] { outline: 1px solid var(--re-warning); }
+/* Explicit selected states remain readable without relying on color alone. */
+.filterTape .hexa-ui-button:is(.service-card, .filter-action-btn, .filter-match-option, .live-toggle)[aria-pressed="true"] {
+  background: var(--re-accent-soft);
+  border-color: var(--re-accent);
+  color: var(--color--kaspersky_green_100);
+  box-shadow: inset 0 0 0 1px var(--re-accent);
+}
+.filterTape .hexa-ui-button[aria-pressed="true"]:hover { background: var(--color--kaspersky_green_800); color: var(--color--kaspersky_green_50); }
+.filter-selection-mark { display: inline-grid; place-items: center; width: 14px; height: 14px; border: 1px solid currentColor; border-radius: 3px; font-size: 11px; }
+.filter-matching { display: grid; gap: 4px; padding: 6px 12px; border-top: 1px solid var(--re-border-light); }
+.filter-summary { color: var(--re-accent-hover); font-size: 12px; }
+.filter-empty-summary { margin: 4px 12px; color: var(--re-text-muted); font-size: 12px; }
+.live-status-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--re-text-muted); }
+.live-toggle[aria-pressed="true"] .live-status-dot { background: var(--re-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--re-accent) 15%, transparent); }
 .filter-indicator { margin: 4px 12px; }
 .filter-mode-badge, .filter-indicator-chip { align-self: flex-start; padding: 2px 8px; border-radius: 4px; background: var(--re-accent-soft); color: var(--re-accent-hover); font-size: 12px; }
 .filter-indicator { overflow: auto; max-height: 72px; overflow-wrap: anywhere; }

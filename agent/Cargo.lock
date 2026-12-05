@@ -592,6 +592,9 @@ checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 [[package]]
 name = "filter-dsl"
 version = "0.1.0"
+dependencies = [
+ "regex",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -1788,7 +1791,7 @@ dependencies = [
 
 [[package]]
 name = "red-eye-agent"
-version = "0.3.7"
+version = "0.3.14"
 dependencies = [
  "anyhow",
  "async-nats",

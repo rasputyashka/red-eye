@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -39,12 +40,7 @@ pub struct NatsClient {
 
 impl NatsClient {
     pub async fn connect(config: &AgentConfig, agent_id: &str) -> anyhow::Result<Self> {
-        let client = ConnectOptions::with_user_and_password(
-            config.nats_login.clone(),
-            config.nats_password.clone(),
-        )
-        .connect(&config.nats_host)
-        .await?;
+        let client = connect_options(config)?.connect(&config.nats_host).await?;
 
         let (packet_tx, packet_rx) = mpsc::channel::<RawPacket>(PACKET_QUEUE_CAPACITY);
         let batch_drops = Arc::new(AtomicU64::new(0));
@@ -72,9 +68,8 @@ impl NatsClient {
         &self.client
     }
 
-    /// Packets dropped because the batching queue was full (broker slow or
-    /// down). Losing packets is acceptable degradation; blocking the
-    /// capture pipeline is not.
+    /// Packets lost in the batcher: queue full (broker slow or down) or a
+    /// failed publish. Losing packets is acceptable; blocking capture is not.
     pub fn batch_queue_drops(&self) -> u64 {
         self.batch_drops.load(Ordering::Relaxed)
     }
@@ -84,21 +79,7 @@ impl NatsClient {
     /// Sync on purpose — callers are packet-forwarding loops that must not
     /// await a broker.
     pub fn send_packet(&self, packet: RawPacket) {
-        match self.packet_tx.try_send(packet) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                let dropped = self.batch_drops.fetch_add(1, Ordering::Relaxed) + 1;
-                if dropped.is_multiple_of(1000) {
-                    warn!(
-                        "NATS packet batching queue full, packets dropped so far: {}",
-                        dropped
-                    );
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                error!("Packet batcher task is gone, dropping packet");
-            }
-        }
+        queue_packet(&self.packet_tx, &self.batch_drops, packet);
     }
 
     pub async fn send_heartbeat(&self, status_json: Vec<u8>) {
@@ -121,6 +102,74 @@ impl NatsClient {
         let topic = format!("agent_commands.{}", self.agent_id);
         let sub = self.client.subscribe(topic).await?;
         Ok(sub)
+    }
+}
+
+/// Empty or unset nats_ca_file means the bundled roots only.
+fn ca_root_path(config: &AgentConfig) -> Option<PathBuf> {
+    let trimmed = config.nats_ca_file.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// A `tls://` or `tlsfirst://` host needs the ClientHello before any INFO:
+/// behind the nginx stream edge the TLS listener is implicit and waits for us.
+fn is_tls_host(url: &str) -> bool {
+    match url.split_once("://") {
+        Some((scheme, _)) => {
+            scheme.eq_ignore_ascii_case("tls") || scheme.eq_ignore_ascii_case("tlsfirst")
+        }
+        None => false,
+    }
+}
+
+/// Credentials plus the optional CA root; every agent connect goes through
+/// this so TLS setup cannot drift between call sites.
+fn connect_options(config: &AgentConfig) -> anyhow::Result<ConnectOptions> {
+    let options = ConnectOptions::with_user_and_password(
+        config.nats_login.clone(),
+        config.nats_password.clone(),
+    );
+    let options = if is_tls_host(&config.nats_host) {
+        options.tls_first()
+    } else {
+        options
+    };
+    let Some(path) = ca_root_path(config) else {
+        return Ok(options);
+    };
+    // Fail here naming the path: async-nats would surface a missing file
+    // only as an inner io error at connect time.
+    let meta = std::fs::metadata(&path)
+        .map_err(|e| anyhow::anyhow!("NATS CA file {} is unreadable: {}", path.display(), e))?;
+    if !meta.is_file() {
+        anyhow::bail!("NATS CA file {} is not a regular file", path.display());
+    }
+    Ok(options.add_root_certificates(path))
+}
+
+/// Packets lost in the batcher (queue full or a failed publish loses the
+/// whole batch); the heartbeat reports the total as batcher_queue_drops.
+fn note_batch_loss(drops: &AtomicU64, packets: usize) -> u64 {
+    drops.fetch_add(packets as u64, Ordering::Relaxed) + packets as u64
+}
+
+/// Never-blocking enqueue with counting: a full queue is a counted drop, a
+/// gone batcher is an error (the pipeline is dying anyway), not a drop.
+fn queue_packet(tx: &mpsc::Sender<RawPacket>, drops: &AtomicU64, packet: RawPacket) {
+    match tx.try_send(packet) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            let dropped = note_batch_loss(drops, 1);
+            if dropped.is_multiple_of(1000) {
+                warn!(
+                    "NATS packet batching queue full, packets dropped so far: {}",
+                    dropped
+                );
+            }
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            error!("Packet batcher task is gone, dropping packet");
+        }
     }
 }
 
@@ -212,11 +261,13 @@ async fn publish_batch(
             // Encode of a Vec of tuples cannot realistically fail; if it
             // does, count the loss and move on (degradation, not crash).
             error!("Failed to encode packet batch ({} packets): {}", count, e);
-            drops.fetch_add(count as u64, Ordering::Relaxed);
+            note_batch_loss(drops, count);
             return;
         }
     };
     if let Err(e) = client.publish(topic.to_string(), payload.into()).await {
+        // A failed publish loses the whole batch: count it, not just log it.
+        note_batch_loss(drops, count);
         error!(
             "Failed to send packet batch ({} packets) to NATS: {}",
             count, e
@@ -227,6 +278,7 @@ async fn publish_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use futures::StreamExt;
 
     #[test]
@@ -259,6 +311,123 @@ mod tests {
         assert_eq!(batch.packets[0].tv_usec, 1);
         assert_eq!(batch.packets[0].tv_sec, 2);
         assert_eq!(batch.packets[0].ethernet_frame, vec![9]);
+    }
+
+    #[test]
+    fn nats_ca_file_empty_means_no_extra_roots() {
+        let config = AgentConfig::parse_from(["red-eye-agent", "--nats-ca-file", ""]);
+        assert_eq!(config.nats_ca_file, "");
+        assert!(ca_root_path(&config).is_none());
+        assert!(connect_options(&config).is_ok());
+    }
+
+    #[test]
+    fn nats_ca_file_set_adds_the_file_as_root() {
+        let dir =
+            std::env::temp_dir().join(format!("red-eye-agent-ca-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = dir.join("stand-ca.pem");
+        // Invented PEM: the options builder stores the path only; a bad
+        // certificate would surface at handshake time, not here.
+        std::fs::write(
+            &ca,
+            "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        let config =
+            AgentConfig::parse_from(["red-eye-agent", "--nats-ca-file", ca.to_str().unwrap()]);
+        assert_eq!(ca_root_path(&config).as_deref(), Some(ca.as_path()));
+        assert!(connect_options(&config).is_ok());
+
+        let missing = dir.join("no-such-ca.pem");
+        let config =
+            AgentConfig::parse_from(["red-eye-agent", "--nats-ca-file", missing.to_str().unwrap()]);
+        let err = connect_options(&config).unwrap_err().to_string();
+        assert!(
+            err.contains(missing.to_str().unwrap()),
+            "error must name the path: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(non_snake_case)] // the name is specified by the spec verbatim
+    fn nats_host_tls_scheme_is_kept_asIs() {
+        let config = AgentConfig::parse_from([
+            "red-eye-agent",
+            "--nats-host",
+            "tls://nats.example:4222",
+            "--nats-ca-file",
+            "",
+        ]);
+        // The scheme is async-nats' business: the agent must not strip or
+        // rewrite it on the way to connect().
+        assert_eq!(config.nats_host, "tls://nats.example:4222");
+        assert!(connect_options(&config).is_ok());
+    }
+
+    /// `tls://` (and `tlsfirst://`) must flip async-nats into tls-first
+    /// mode; the flag is pub(crate) so Debug output is the only window.
+    #[test]
+    fn tls_host_connects_tls_first() {
+        assert!(is_tls_host("tls://nats.example:4222"));
+        assert!(is_tls_host("tlsfirst://nats.example:4222"));
+        let config =
+            AgentConfig::parse_from(["red-eye-agent", "--nats-host", "tls://nats.example:4222"]);
+        let debug = format!("{:?}", connect_options(&config).unwrap());
+        assert!(
+            debug.contains(r#""tls_first": true"#),
+            "tls_first must be on for a tls host: {debug}"
+        );
+    }
+
+    #[test]
+    fn plaintext_host_does_not() {
+        for url in ["nats://nats.example:4222", "nats.example:4222"] {
+            assert!(!is_tls_host(url));
+            let config = AgentConfig::parse_from(["red-eye-agent", "--nats-host", url]);
+            let debug = format!("{:?}", connect_options(&config).unwrap());
+            assert!(
+                debug.contains(r#""tls_first": false"#),
+                "tls_first must stay off for {url}: {debug}"
+            );
+        }
+    }
+
+    /// Batch losses are counted in packets, not events: a failed publish of
+    /// a 32-packet batch costs 32, a full-queue drop costs 1.
+    #[test]
+    fn batch_loss_counter_sums_packets_not_events() {
+        let drops = AtomicU64::new(0);
+        assert_eq!(note_batch_loss(&drops, 1), 1);
+        assert_eq!(note_batch_loss(&drops, 32), 33);
+        assert_eq!(drops.load(Ordering::Relaxed), 33);
+    }
+
+    /// The fake-channel pattern for send_packet: a full queue is a counted
+    /// drop, a closed queue (batcher gone) is an error and not a drop.
+    #[test]
+    fn full_queue_drops_are_counted_and_closed_are_not() {
+        let (tx, mut rx) = mpsc::channel::<RawPacket>(1);
+        let drops = Arc::new(AtomicU64::new(0));
+
+        queue_packet(&tx, &drops, (1, 0, vec![1]));
+        assert_eq!(drops.load(Ordering::Relaxed), 0, "queued, not dropped");
+        queue_packet(&tx, &drops, (2, 0, vec![2]));
+        queue_packet(&tx, &drops, (3, 0, vec![3]));
+        assert_eq!(drops.load(Ordering::Relaxed), 2, "both full-queue hits");
+
+        assert_eq!(rx.try_recv().unwrap(), (1, 0, vec![1]));
+        drop(rx);
+        queue_packet(&tx, &drops, (4, 0, vec![4]));
+        assert_eq!(
+            drops.load(Ordering::Relaxed),
+            2,
+            "a closed queue is an error, not a drop"
+        );
     }
 
     /// Live measurement: 50k packets through the scratch broker, one
@@ -336,7 +505,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a scratch NATS broker (NATS_TEST_URL, default nats://127.0.0.1:4222)"]
     async fn nats_partial_batch_flushes_on_timer_live() {
-        use clap::Parser;
         use futures::StreamExt;
 
         let url = std::env::var("NATS_TEST_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
